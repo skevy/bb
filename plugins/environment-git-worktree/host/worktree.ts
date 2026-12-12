@@ -122,24 +122,67 @@ function classifyConcurrentRemoteRefUpdateError(
 }
 
 async function ensureExistingWorkspaceMatches(
-  targetPath: string,
-  branchName: string | null,
-  signal: AbortSignal | undefined,
+  args: CreateWorktreeArgs,
+  completedBranch: string | null,
 ): Promise<boolean> {
   try {
-    await fs.access(targetPath);
+    await fs.access(args.targetPath);
   } catch {
     return false;
   }
 
+  const completed =
+    args.branchName === null
+      ? completedBranch !== null
+      : completedBranch === args.branchName;
+  let targetCommonDir: string;
   try {
-    const currentBranch = await getCurrentBranch(targetPath);
-    throwIfProvisionAborted(signal);
-    return branchName === null || currentBranch === branchName;
+    targetCommonDir = await getGitCommonDir(
+      args.targetPath,
+      signalOptions(args.signal),
+    );
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (args.signal?.aborted) throw error;
+    if (completed) {
+      throw new WorkspaceError(
+        "existing_worktree_mismatch",
+        `Cannot verify the Git repository of completed worktree ${args.targetPath}, so it was left alone.`,
+      );
+    }
     return false;
   }
+
+  const sourceCommonDir = await getGitCommonDir(
+    args.sourcePath,
+    signalOptions(args.signal),
+  );
+  const entries = await listGitWorktrees({
+    sourcePath: args.sourcePath,
+    maxEntries: Infinity,
+    ...(args.signal !== undefined ? { signal: args.signal } : {}),
+  });
+  const entry = findWorktreeEntry(
+    entries,
+    await realpathOrResolved(args.targetPath),
+  );
+  throwIfProvisionAborted(args.signal);
+  if (
+    (await realpathOrResolved(targetCommonDir)) !==
+      (await realpathOrResolved(sourceCommonDir)) ||
+    entry === null ||
+    entry.isMain ||
+    entry.isBare ||
+    entry.prunable
+  ) {
+    throw new WorkspaceError(
+      "existing_worktree_mismatch",
+      `${args.targetPath} is not a worktree of ${args.sourcePath} that bb can reuse, so it was left alone.`,
+    );
+  }
+  if (args.branchName === null) return completed;
+  return (
+    entry.branch === args.branchName || (entry.branch === null && completed)
+  );
 }
 
 async function realpathOrResolved(target: string): Promise<string> {
@@ -588,30 +631,17 @@ export async function createWorktree(
 ): Promise<{ path: string; ownsBranch: boolean }> {
   throwIfProvisionAborted(args.signal);
   const branchName = args.branchName;
-  if (branchName === null) {
-    if (
-      (await ensureExistingWorkspaceMatches(
-        args.targetPath,
-        null,
-        args.signal,
-      )) &&
-      (await readCompletedBranch(args.completionPath)) !== null
-    )
+  const completedBranch = await readCompletedBranch(args.completionPath);
+  if (await ensureExistingWorkspaceMatches(args, completedBranch)) {
+    if (branchName === null)
       return { path: args.targetPath, ownsBranch: false };
-  } else if (
-    await ensureExistingWorkspaceMatches(
-      args.targetPath,
-      branchName,
-      args.signal,
-    )
-  ) {
     const existing = {
       path: args.targetPath,
       ownsBranch:
         args.branchMode === "reset" ||
         (await isKeptOwnedBranch(args.sourcePath, branchName)),
     };
-    if ((await readCompletedBranch(args.completionPath)) === branchName) {
+    if (completedBranch === branchName) {
       return existing;
     }
     try {
@@ -1218,12 +1248,13 @@ async function cleanUpOwnedBranch(args: {
 export async function listGitWorktrees(args: {
   sourcePath: string;
   signal?: AbortSignal;
+  maxEntries?: number;
 }): Promise<GitWorktreeEntry[]> {
   const result = await runGit(["worktree", "list", "--porcelain", "-z"], {
     cwd: args.sourcePath,
     ...(args.signal !== undefined ? { signal: args.signal } : {}),
   });
-  return parseWorktreeListPorcelain(result.stdout);
+  return parseWorktreeListPorcelain(result.stdout, args.maxEntries);
 }
 
 export async function listAdoptableWorktrees(args: {
